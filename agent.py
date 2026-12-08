@@ -270,7 +270,65 @@ def model(state: State):
         "search_results": ""
     }
 
-_messages = []
+
+#---------------------------------------------------
+# GRAPH
+graph = StateGraph(State)
+
+graph.add_node("classifier", classifier)
+graph.add_node("web_search", web_search)
+graph.add_node("model", model)
+
+graph.add_edge(START, "classifier")
+
+graph.add_conditional_edges(
+    "classifier",
+    router,
+    ["web_search", "model"]
+)
+
+graph.add_edge("web_search", "model")
+
+graph.add_edge("model", END)
+
+app = graph.compile()
+#-----------------------------------------------
+
+#------------------
+#SELECT CONVERSATION
+print("Select a conversation")
+print("1-chat nr1")
+print("2-chat nr2")
+
+while True:
+
+    choice = input("User: ")
+
+    if choice in chats:
+        break
+
+    print("Invalid number. Please select 1 or 2.")
+
+selected_chat = chats[choice]
+
+print(f"\nSelected conversation: {selected_chat}\n")
+
+#-------------------------
+#PERMANENT MEMORY
+db_file = "conversation_history.db" 
+
+with SqliteSaver.from_conn_string(db_file) as memory:
+
+    app = graph.compile(checkpointer=memory) 
+
+    config = {
+        "configurable": {
+            "thread_id": selected_chat
+        }
+    }
+
+#--------------------------
+_messages = db_file
 
 def answer(prompt: str) -> str:
     """Return the final answer to ONE user message, as a nonempty string.
@@ -289,7 +347,8 @@ def answer(prompt: str) -> str:
 
     result = app.invoke({
         "messages": _messages
-    })
+    }, 
+    config=config)
 
     _messages = result["messages"]
     return result["messages"][-1].content
@@ -364,28 +423,6 @@ def ingest(folder: str) -> int:
     # 4. Only after successful indexing, replace the exception below with:
     #    return len(documents)
     raise NotImplementedError("Add document processing, chunking, embeddings, and index storage.")
-
-
-# GRAPH
-graph = StateGraph(State)
-
-graph.add_node("classifier", classifier)
-graph.add_node("web_search", web_search)
-graph.add_node("model", model)
-
-graph.add_edge(START, "classifier")
-
-graph.add_conditional_edges(
-    "classifier",
-    router,
-    ["web_search", "model"]
-)
-
-graph.add_edge("web_search", "model")
-
-graph.add_edge("model", END)
-
-app = graph.compile()
 
 
 # CHAT
