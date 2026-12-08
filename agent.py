@@ -20,6 +20,8 @@ from langgraph.prebuilt import ToolNode
 import json
 from typing import Literal
 from langgraph.graph import END
+import sqlite3
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 load_dotenv()
 
@@ -220,16 +222,22 @@ SAFE or UNSAFE.
     return True, ""
 #----------------------------------------------------------------------------------------------------
 
+def _get_db_path() -> Path:
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    return STORAGE_DIR / "conversation_history.db"
 
 def model(state: State):
     system_prompt = """
     You are a helpful and reliable AI assistant.
     Answer in the same language the user writes in.
 
-    If web search results are available, use them
-    to answer the user's question.
-    If no web search results are available, 
-    answer using your existing knowledge.
+    If web search results are available, use them to answer the user's question.
+    If no web search results are available, answer using your existing knowledge and the conversation history below.
+
+    IMPORTANT:
+    - You DO have memory of this conversation (shown in CONVERSATION HISTORY below).
+    - NEVER say that you do not have access to conversation history or previous messages.
+    - If the user asks what you talked about earlier, summarize the messages from CONVERSATION HISTORY.
 
     Do not invent facts.
     """
@@ -238,38 +246,47 @@ def model(state: State):
     safe, reason = input_guardrail(last_message)
 
     if not safe:
-        print("[INPUT BLOCKED]: ", reason) #przyczyna czemu jest unsafe okreslona przez blockera
+        print("[INPUT BLOCKED]: ", reason)
         return {
-            "messages" : [AIMessage(content="I cannot process this message")]
+            "messages": [AIMessage(content="I cannot process this message")]
         }
-
 
     safe, reason = safety_classifier(last_message)
 
     if not safe:
-        print("[INPUT BLOCKED 2]: ", reason)  #przyczyna czemu jest unsafe okreslona przez blockera
+        print("[INPUT BLOCKED 2]: ", reason)
         return {
-            "messages" : [AIMessage(content="I cannot process this message")]
+            "messages": [AIMessage(content="I cannot process this message")]
         }
 
 
-    if state.get("search_results"):  
+    past_messages = state["messages"][:-1]
+    if past_messages:
+        history_lines = []
+        for msg in past_messages:
+            role = "User" if isinstance(msg, HumanMessage) else "Assistant"
+            history_lines.append(f"{role}: {msg.content}")
+        system_prompt += "\n\nCONVERSATION HISTORY:\n" + "\n".join(history_lines)
+
+    if state.get("search_results"):
         system_prompt += f"""
+
         WEB SEARCH RESULTS:
         {state["search_results"]}
         """
 
-    # call the llm 
+    # call the llm
     response = llm.invoke([
-        SystemMessage(content = system_prompt),
-        *state["messages"]
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=last_message)
     ])
 
+    clean_content = re.sub(r"<think>.*?</think>", "", response.content, flags=re.DOTALL).strip()
+
     return {
-        "messages": [response],
+        "messages": [AIMessage(content=clean_content)],
         "search_results": ""
     }
-
 
 #---------------------------------------------------
 # GRAPH
@@ -294,77 +311,43 @@ graph.add_edge("model", END)
 app = graph.compile()
 #-----------------------------------------------
 
-#------------------
-#SELECT CONVERSATION
-print("Select a conversation")
-print("1-chat nr1")
-print("2-chat nr2")
-
-while True:
-
-    choice = input("User: ")
-
-    if choice in chats:
-        break
-
-    print("Invalid number. Please select 1 or 2.")
-
-selected_chat = chats[choice]
-
-print(f"\nSelected conversation: {selected_chat}\n")
-
-#-------------------------
-#PERMANENT MEMORY
-db_file = "conversation_history.db" 
-
-with SqliteSaver.from_conn_string(db_file) as memory:
-
-    app = graph.compile(checkpointer=memory) 
-
-    config = {
-        "configurable": {
-            "thread_id": selected_chat
-        }
-    }
-
-#--------------------------
-_messages = db_file
 
 def answer(prompt: str) -> str:
-    """Return the final answer to ONE user message, as a nonempty string.
+    db_path = _get_db_path()
+    config = {"configurable": {"thread_id": SESSION_ID}}
 
-    Implement your final agent features here. Repeated calls in the same process
-    should be considered to belong to the same conversation. Save durable memory
-    before returning and restore it on the next launch with the same STORAGE_DIR
-    and SESSION_ID.
+    with SqliteSaver.from_conn_string(str(db_path)) as memory:
+        app = graph.compile(checkpointer=memory)
+        result = app.invoke(
+            {"messages": [HumanMessage(content=prompt)]},
+            config=config,
+        )
 
-    Do not call input(), return a generator, or require the caller to supply
-    history. Raise an exception on failure instead of returning an error as an
-    apparently successful answer. Printing diagnostic logs is allowed.
-    """
-    global _messages
-    _messages.append(HumanMessage(content=prompt))
+    raw_reply = result["messages"][-1].content
+    clean_reply = re.sub(r"<think>.*?</think>", "", raw_reply, flags=re.DOTALL).strip()
 
-    result = app.invoke({
-        "messages": _messages
-    }, 
-    config=config)
+    if not clean_reply:
+        raise RuntimeError("Agent produced an empty response.")
 
-    _messages = result["messages"]
-    return result["messages"][-1].content
-    #return "MOCK ANSWER: replace this response with your agent's answer."
+    return clean_reply
 
 
 def reset() -> None:
-    """Clear all the conversation history memory; return None.
+    db_path = _get_db_path()
+    if not db_path.exists():
+        return None
 
-    A call to this function should only delete the conversation history.
-    The document index (RAG) should be maintained.
-    """
+    with sqlite3.connect(str(db_path)) as conn:
+        cursor = conn.cursor()
+        for table in ("checkpoints", "writes"):
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            )
+            if cursor.fetchone():
+                cursor.execute(f"DELETE FROM {table} WHERE thread_id = ?", (SESSION_ID,))
+        conn.commit()
 
-    # YOUR IMPLEMENTATION STARTS HERE.
-    global _messages
-    _messages = []
     return None
 
 
@@ -434,6 +417,11 @@ if __name__ == "__main__":
 
         if question == "exit":
             break
+
+        if question== "reset":
+            reset()
+            print("Memory cleaned")
+            continue
 
         print("Agent:", answer(question))
         print()
