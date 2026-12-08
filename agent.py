@@ -1,11 +1,12 @@
-#FEATURES IMPLEMETED:
-#WEB SEARCH WITH TAVILY
-#SAFEGUARDS
-#CONSTANT MEMORY (conversation history per session)
-#LONG-TERM MEMORY (facts about the user shared across sessions)
-#RAG (ingest documents into Chroma, retrieve relevant chunks, cite the source files)
+# FEATURES IMPLEMENTED:
+# - TERMINAL CONVERSATIONAL INTERFACE (interactive CLI loop with 'exit' and 'reset')
+# - COURSE GATEWAY LLM INFERENCE (qwen3:8b via ISCTE gateway with retry/backoff handling)
+# - SYSTEM INSTRUCTIONS & SAFEGUARDS (two-stage prompt injection defense + untrusted context isolation + anti-memory-poisoning)
+# - WEB SEARCH TOOL WITH TAVILY (LLM search classifier + conditional routing + automatic source citations)
+# - SHORT-TERM MEMORY (persistent per-session conversation history via SqliteSaver)
+# - LONG-TERM MEMORY (cross-session user fact extraction, deduplication, and updates via SqliteStore)
+# - RAG KNOWLEDGE BASE (recursive .txt ingestion, chunking, gateway embeddings with nomic-embed-text, ChromaDB retrieval & file citations)
 
-# DO NOT CHANGE THE NAME OF THIS FILE
 #IMPORTS
 import os
 from pathlib import Path
@@ -37,11 +38,6 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 load_dotenv()
 
-# THE FOLLOWING TWO LINES SHOULD NOT BE CHANGED.
-# All generated files by your agent should be stored in a folder given by this
-# STORAGE_DIR environmental parameter.
-# Your agent should use the session ID given by the environment parameter
-# SESSION_ID to select conversation memory.
 STORAGE_DIR = Path(os.environ.get("AGENT_STORAGE_DIR", "./agent_data")).resolve()
 SESSION_ID = os.environ.get("AGENT_SESSION_ID", "default")
 
@@ -202,6 +198,7 @@ def classifier(state: State):
         "search_results": ""
     }
 
+#------------------------------------------------------------------------
 #ROUTER
 def router(state: State) -> Literal["web_search", "model"]:  
     classification = state["classification"]
@@ -211,7 +208,9 @@ def router(state: State) -> Literal["web_search", "model"]:
 
     print("ROUTER: Going directly to model")
     return "model"
+#-------------------------------------------------------------------
 
+#------------------------------------------------------------------------
 # WEB SEARCH NODE
 def web_search(state: State):
     query = state["query"]
@@ -245,8 +244,10 @@ def web_search(state: State):
         "search_results": "\n\n".join(blocks) if blocks else "The web search returned no results.",
         "sources": sources
     }
+#------------------------------------------------------------------------
 
-# SOURCES - appended by code, so the list is always present and never invented by the model
+# SOURCES
+#------------------------------------------------------------------------
 def add_sources(answer_text: str, sources: list[dict]) -> str:
     # Usuwa sekcję "Sources:" na końcu odpowiedzi, jeśli model wygenerował ją sam mimo zakazu
     answer_text = re.sub(r"\n+Sources:\s*\n.*$", "", answer_text, flags=re.DOTALL | re.IGNORECASE).strip()
@@ -795,11 +796,7 @@ def ingest(folder: str) -> int:
             "source": path.relative_to(source_folder).as_posix(),
         })
 
-    # YOUR IMPLEMENTATION STARTS HERE.
 
-    # `documents` now contains one dictionary per source file, for example:
-    # {"text": "I started a new project called ...", "source": "projects/new_project.txt"}
-    #
     # 1. Split every document into chunks; each chunk keeps its source file for citations.
     splitter = RecursiveCharacterTextSplitter(
         chunk_size = CHUNK_SIZE,
@@ -855,7 +852,7 @@ def ingest(folder: str) -> int:
 
     print(f"[RAG] indexed {len(documents)} file(s), {len(texts)} chunk(s)", file=sys.stderr)
 
-    # 4. Number of indexed SOURCE FILES (not chunks).
+    # 4. Number of indexed SOURCE FILES 
     return len(documents)
 
 
@@ -886,7 +883,6 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             print("\n[interrupted]")
         except Exception as error:
-            # e.g. gateway timeout or busy gateway: report it and keep the chat running
             print(f"Agent error: {error}")
         print()
 
